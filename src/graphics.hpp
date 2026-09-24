@@ -10,6 +10,14 @@ typedef struct SpoutMeta
     HANDLE handle;
 } SpoutMeta_t;
 
+// Spout stores 0 for legacy/compatible senders and D3DFMT_A8R8G8B8 (21) / D3DFMT_X8R8G8B8 (22)
+// for DX9 senders. None are valid DXGI formats; Spout itself treats them all as BGRA8.
+inline DXGI_FORMAT SpoutToDxgiFormat(DWORD format) {
+    if (format == 0 || format == 21 || format == 22)
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    return static_cast<DXGI_FORMAT>(format);
+}
+
 class GraphicsSystem {
 public:
     GraphicsSystem(std::shared_ptr<spdlog::logger>& logger) {
@@ -140,21 +148,15 @@ public:
             return;
         }
 
-        //Not sure why we do this
-        m_BackBuffer->Release();
+        m_BackBuffer.Reset();
 
     };
 
     void Shutdown() {
         // Shutdown the graphics system
-        if (m_Device) {
-            m_Device->Release();
-            m_Device = nullptr;
-        }
-        if (m_Context) {
-            m_Context->Release();
-            m_Context = nullptr;
-        }
+        m_Context.Reset();
+        m_SwapChain.Reset();
+        m_Device.Reset();
     };
 
     void SetGraphicsAdapter(int index) {
@@ -193,7 +195,7 @@ public:
 
         // Check if the sender name is valid
         if (senders.find(senderName) == senders.end()) {
-			m_Logger->error("Sender not found: {}", senderName);
+			m_Logger->debug("Sender not found: {}", senderName);
 			return false;
 		}
         
@@ -205,7 +207,7 @@ public:
             return false;
         }
 
-        meta.format = (DXGI_FORMAT)format;
+        meta.format = SpoutToDxgiFormat(format);
 
         if (!meta.handle) {
             m_Logger->error("Sender handle is null");
@@ -213,10 +215,6 @@ public:
         }
 
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-
-
-
-        spoutFrameCount frameCount;
 
         if (!m_SpoutDirectX.OpenDX11shareHandle(m_Device.Get(), texture.GetAddressOf(), meta.handle)) {
             m_Logger->error("Failed to open DX11 share handle");
@@ -229,11 +227,14 @@ public:
         }
 
 
-        frameCount.EnableFrameCount(senderName.c_str());
+        // spoutFrameCount owns raw handles and heap pointers and has no copy/move semantics,
+        // so construct it in place: copying from a local would leave the map entry holding
+        // handles and pointers the local's destructor has already closed/freed.
+        m_SpoutFrameCounts[senderName].EnableFrameCount(senderName.c_str());
         m_SpoutTextures[senderName] = texture;
-        m_SpoutFrameCounts[senderName] = std::move(frameCount);
-        m_SpoutMeta[senderName] = std::move(meta);
+        m_SpoutMeta[senderName] = meta;
         m_ActiveReceivers.insert(senderName);
+        m_Logger->info("Added spout source: {} {}x{} format {} (raw {})", senderName, meta.width, meta.height, static_cast<int>(meta.format), format);
         return true;
     };
 
@@ -270,7 +271,7 @@ public:
             return false;
         }
 
-        meta.format = (DXGI_FORMAT)fm;
+        meta.format = SpoutToDxgiFormat(fm);
 
 
         if (!meta.handle) {
@@ -286,11 +287,11 @@ public:
         // Recreate the staging texture
         createStagingTexture(senderName, meta.width, meta.height, meta.format);
 
-        m_SpoutMeta[senderName] = std::move(meta);
+        m_SpoutMeta[senderName] = meta;
         m_SpoutTextures[senderName] = texture;
 
 
-        m_Logger->info("Reconfigured spout source: {} to {}x{}", senderName, meta.width, meta.height);
+        m_Logger->info("Reconfigured spout source: {} to {}x{} format {}", senderName, meta.width, meta.height, static_cast<int>(meta.format));
         return true;
     };
 
@@ -330,7 +331,7 @@ public:
             m_Logger->error("Failed to get sender info");
             return;
         }
-        if (width != meta.width || height != meta.height || format != meta.format || handle != meta.handle ) {
+        if (width != meta.width || height != meta.height || SpoutToDxgiFormat(format) != meta.format || handle != meta.handle ) {
             m_Logger->error("Sender info has changed");
             ReconfigureSpoutSource(senderName);
         }
@@ -338,8 +339,9 @@ public:
         auto& frame = m_SpoutFrameCounts[senderName];
         auto texture = m_SpoutTextures[senderName];
         auto stagingTexture = m_StagingTextures[senderName];
-        //remive middle if broke
-        if (m_Device && frame.IsFrameNew() && frame.GetNewFrame()) {
+        // Don't gate on IsFrameNew(): it returns the *previous* GetNewFrame() result, so one
+        // "no new frame" poll would latch it false and GetNewFrame() would never run again.
+        if (m_Device && frame.GetNewFrame()) {
             if (!texture || !stagingTexture || !m_Context) {
                 m_Logger->error("Failed to get spout texture or staging texture");
                 return;
@@ -355,7 +357,6 @@ public:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> GetTexture(const std::string& senderName) {
         // Get the spout texture
         if (m_ActiveReceivers.find(senderName) == m_ActiveReceivers.end()) {
-            m_Logger->error("Sender not found in active receivers");
             return nullptr;
         }
         return m_StagingTextures.at(senderName);
@@ -364,7 +365,6 @@ public:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> GetShaderResourceView(const std::string& senderName) {
         // Get the shader resource view
         if (m_ActiveReceivers.find(senderName) == m_ActiveReceivers.end()) {
-            m_Logger->error("Sender not found in active receivers");
             return nullptr;
         }
         return m_SRVs.at(senderName);

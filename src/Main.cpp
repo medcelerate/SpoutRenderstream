@@ -67,6 +67,9 @@ DXGI_FORMAT toDxgiFormat(RSPixelFormat format)
         return DXGI_FORMAT_R32G32B32A32_FLOAT;
     case RS_FMT_RGBA16:
         return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case RS_FMT_RGBA8:
+    case RS_FMT_RGBX8:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
     default:
         throw std::runtime_error("Unhandled RS pixel format");
     }
@@ -86,6 +89,8 @@ void GenerateRenderStreamSchema(
     scoped.schema.engineVersion = _strdup(("RS" + std::to_string(RENDER_STREAM_VERSION_MAJOR) + "." + std::to_string(RENDER_STREAM_VERSION_MINOR)).c_str());
     scoped.schema.pluginVersion = _strdup("3.0");
     scoped.schema.info = "";
+    // RS3.0: ScopedSchema::reset() leaves this uninitialised, so without this d3 receives stack garbage.
+    scoped.schema.workingColourSpace = RS_COLOUR_SPACE_UNKNOWN;
 
 
 
@@ -190,7 +195,8 @@ bool GenerateDX11Texture(
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     desc.CPUAccessFlags = 0;
-    desc.MiscFlags = 0;
+    // RenderStream shares the stream texture with d3 (matches the disguise DX11 sample).
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
     HRESULT hr = device->CreateTexture2D(&desc, nullptr, target.texture.GetAddressOf());
     if (FAILED(hr))
     {
@@ -530,7 +536,10 @@ int main(int argc, char* argv[])
                 {
                     const StreamDescription& description = Descriptions->streams[i];
                     RenderTarget& target = renderTargets[description.handle];
-                    GenerateDX11Texture(Graphics.GetDevice(), target, description.width, description.height, description.format);
+                    logger->info("Stream {} ({}): {}x{} format {} channel '{}'", i, description.name ? description.name : "",
+                        description.width, description.height, static_cast<uint32_t>(description.format), description.channel ? description.channel : "");
+                    if (!GenerateDX11Texture(Graphics.GetDevice(), target, description.width, description.height, description.format))
+                        logger->error("Failed to create render target for stream {}", i);
                    // Graphics.AddSpoutSource(description.channel);
                 }
 
@@ -638,12 +647,14 @@ int main(int argc, char* argv[])
 
             //Check if the description channel matches a spout channel
 
-            Graphics.AddSpoutSource(description.channel);
+            const std::string channel = description.channel ? description.channel : "";
+            if (!channel.empty())
+                Graphics.AddSpoutSource(channel);
 
-            auto stagingTexture = Graphics.GetTexture(description.channel);
-            auto stagingSRV = Graphics.GetShaderResourceView(description.channel);
+            auto stagingTexture = Graphics.GetTexture(channel);
+            auto stagingSRV = Graphics.GetShaderResourceView(channel);
             if (stagingTexture && stagingSRV) {
-                Graphics.ReadFrame(description.channel);
+                Graphics.ReadFrame(channel);
             }
 
             if (!stagingTexture || !stagingSRV) {
@@ -661,6 +672,9 @@ int main(int argc, char* argv[])
             }
             //Using a pixel shader and vertex shader we will blit the output
 
+            // The RenderStream DLL works on this same immediate context inside sendFrame, so don't
+            // rely on pipeline state persisting between frames: reset everything we don't set below.
+            D3DContext->ClearState();
             D3DContext->OMSetRenderTargets(1, target.view.GetAddressOf(), nullptr);
 
             const float clearColour[4] = { 0.f, 0.8f, 0.f, 0.f };
@@ -698,6 +712,10 @@ int main(int argc, char* argv[])
 
            // D3DContext->PSSetShaderResources(0, 1, stagingSRV.GetAddressOf());
             D3DContext->Draw(6,0);
+
+            // Unbind the SRV so the next ReadFrame's CopyResource into it isn't hazarded.
+            ID3D11ShaderResourceView* nullSRV = nullptr;
+            D3DContext->PSSetShaderResources(0, 1, &nullSRV);
 
             //Check for errors
 
